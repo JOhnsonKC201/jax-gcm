@@ -385,6 +385,46 @@ through the standard physics-coupling path. The same setup works under
 SPEEDY, ECHAM, or any other physics package, on any
 :class:`DynamicalCore` backend.
 
+.. note::
+   ``NudgingTarget`` fields use the model-state units: winds in m/s,
+   temperature in K, and specific humidity in **g/kg**. ERA5 stores
+   humidity in kg/kg, so multiply by 1000 before building the target.
+
+Learned bias correction
+-----------------------
+
+Where nudging needs the reference data at every step, the NN bias
+correction (``jcm/physics/bias_correction``) learns the correction once
+and then runs from the model state alone: a small per-column MLP reads
+the (T, q, u, v) profiles and adds a correction tendency on top of the
+physics. It trains in two stages (Rasp, 2020):
+
+1. **Offline warm-up**: run the model nudged toward ERA5, record the
+   nudge it needed each step, and fit the network to reproduce it
+   (``offline_training.py``; the workflow lives in
+   ``notebooks/07_bias_correction_offline_training.ipynb``).
+2. **Online fine-tune**: roll the model forward N steps with the term
+   active, compare the final state to ERA5 at that lead time, and
+   backprop the error through the rollout into the weights only
+   (``online_training.py``; ``notebooks/08_bias_correction_online_training.ipynb``).
+   The rollout length follows a curriculum (6 h, 12 h, 24 h) so the
+   network first learns cheap short-horizon fixes before being held
+   accountable for day-long trajectories.
+
+At run time the trained term is one line:
+
+.. code-block:: python
+
+   from jcm.physics.bias_correction import load_bias_correction
+
+   physics = speedy_physics() + load_bias_correction('online_term_t31.npz')
+   model = Model(coords=coords, terrain=terrain, physics=physics)
+
+A freshly constructed term (``make_bias_correction(coords)``) is a
+zero-initialised no-op, so composing it changes nothing until it is
+trained. Like nudging, the term is dycore-agnostic and
+broadcasting-native.
+
 Multi-Device Parallelization
 -----------------------------
 

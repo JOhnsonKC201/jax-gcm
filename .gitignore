@@ -184,6 +184,9 @@ notebooks/model_state.nc
 *.nc
 !jcm/data/bc/**/*.nc
 !jcm/data/test/**/*.nc
+# The offline normalisation stats ship with the trained terms: every warm
+# start is rebuilt from them, so a term without them is not reproducible.
+!jcm/data/bias_correction/*.nc
 
 # Docker remote setup
 startup.sh
@@ -197,3 +200,6 @@ docs/source/speedy_translation.rst
 
 # Local claude files
 .claude/
+
+# Notebook figure output (notebooks 07/08 default FIG_DIR)
+figures/
