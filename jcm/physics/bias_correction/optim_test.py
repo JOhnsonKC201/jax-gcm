@@ -4,6 +4,7 @@ import unittest
 
 import jax
 import jax.numpy as jnp
+import jax.tree_util as jtu
 import numpy as np
 
 from jcm.physics.bias_correction.optim import (
@@ -80,6 +81,69 @@ class TestAdam(unittest.TestCase):
         m, v = adam_init(params)
         step = jax.jit(lambda p, g, m, v, t: adam_update(p, g, m, v, t, 1e-3))
         out, _, _ = step(params, grads, m, v, jnp.asarray(1.0))
+        self.assertTrue(bool(jnp.all(jnp.isfinite(out[0]))))
+
+
+class TestAdamPerParameterLR(unittest.TestCase):
+    """A pytree ``lr`` gives each leaf its own rate.
+
+    This exists for the widened-context problem: Adam's step is bounded by
+    ``lr`` whatever the gradient, so a zero-initialised row added at the
+    climatology stage cannot move further than ``updates * lr``. The shipped
+    budget caps it at ~6% of Glorot scale and the real terms reached 0.4%,
+    which makes the new input numerically inert. A per-leaf rate lets those
+    rows train without touching the converged ones.
+    """
+
+    def test_uniform_pytree_lr_matches_scalar_lr(self):
+        # The per-leaf path must be a strict generalisation: filling the tree
+        # with one value has to reproduce the scalar path exactly, or existing
+        # runs would silently change.
+        params = (jnp.array([1.0, -2.0]), jnp.array([0.5]))
+        grads = (jnp.array([0.3, 0.7]), jnp.array([-0.2]))
+        m, v = adam_init(params)
+        t = jnp.asarray(3.0)
+
+        scalar, _, _ = adam_update(params, grads, m, v, t, 1e-3)
+        tree_lr = jtu.tree_map(lambda p: jnp.full_like(p, 1e-3), params)
+        per_leaf, _, _ = adam_update(params, grads, m, v, t, tree_lr)
+
+        for a, b in zip(scalar, per_leaf, strict=True):
+            np.testing.assert_allclose(np.asarray(a), np.asarray(b), rtol=1e-6)
+
+    def test_zero_lr_leaf_is_frozen(self):
+        # The mask this enables: rate 0 on converged weights, non-zero on the
+        # new rows, so a warm start can train an added input in place.
+        params = (jnp.array([1.0]), jnp.array([1.0]))
+        grads = (jnp.array([1.0]), jnp.array([1.0]))
+        m, v = adam_init(params)
+        tree_lr = (jnp.zeros_like(params[0]), jnp.full_like(params[1], 1e-2))
+
+        out, _, _ = adam_update(params, grads, m, v, jnp.asarray(1.0), tree_lr)
+
+        np.testing.assert_array_equal(np.asarray(out[0]), np.asarray(params[0]))
+        self.assertLess(float(out[1][0]), 1.0)
+
+    def test_within_leaf_mask_freezes_selected_rows(self):
+        # The real use is a mask INSIDE one kernel: old rows frozen, appended
+        # rows live. Broadcasting within a leaf has to work, not just per-leaf.
+        params = (jnp.ones((3, 2)),)
+        grads = (jnp.ones((3, 2)),)
+        m, v = adam_init(params)
+        mask = jnp.array([[0.0, 0.0], [0.0, 0.0], [1e-2, 1e-2]])
+
+        out, _, _ = adam_update(params, grads, m, v, jnp.asarray(1.0), (mask,))
+
+        np.testing.assert_array_equal(np.asarray(out[0][:2]), np.ones((2, 2)))
+        self.assertLess(float(out[0][2, 0]), 1.0)
+
+    def test_per_parameter_lr_is_jit_compatible(self):
+        params = (jnp.ones(4),)
+        grads = (jnp.ones(4),)
+        m, v = adam_init(params)
+        step = jax.jit(adam_update)
+        out, _, _ = step(params, grads, m, v, jnp.asarray(1.0),
+                         (jnp.full(4, 1e-3),))
         self.assertTrue(bool(jnp.all(jnp.isfinite(out[0]))))
 
 

@@ -1,6 +1,8 @@
 """Tests for the ERA5 regrid helper (synthetic dataset, no cloud access)."""
 
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -8,7 +10,11 @@ import xarray as xr
 
 from jcm.physics.bias_correction.era5_data import (
     cadence_slicing,
+    drop_leap_day,
     era5_ds_to_model_grid,
+    load_era5,
+    load_era5_span,
+    model_clock_seconds,
     times_to_seconds,
 )
 from jcm.physics.speedy.speedy_coords import get_speedy_coords
@@ -113,6 +119,151 @@ class TestEra5Regrid(unittest.TestCase):
         self.assertTrue(seam.any(), "test needs model lons past the source max")
         np.testing.assert_allclose(got[seam], truth[seam], atol=1.0)
         np.testing.assert_allclose(got, truth, atol=1.0)
+
+
+class TestLeapDayHandling(unittest.TestCase):
+    """29 February must not reach a model running SPEEDY's 365_day calendar."""
+
+    @staticmethod
+    def _axis(start, periods):
+        times = pd.date_range(start, periods=periods, freq="6h")
+        return xr.Dataset({"x": ("time", np.zeros(periods))},
+                          coords={"time": times})
+
+    def test_noop_on_non_leap_year(self):
+        # 2001 has no 29 February, so this must return the axis untouched --
+        # the regression guard for every result produced before this change.
+        ds = self._axis("2001-01-01", 4 * 365)
+        kept = drop_leap_day(ds)
+        self.assertEqual(kept.sizes["time"], 4 * 365)
+        np.testing.assert_array_equal(np.asarray(kept.time.values),
+                                      np.asarray(ds.time.values))
+
+    def test_removes_only_the_leap_day(self):
+        ds = self._axis("2004-01-01", 4 * 366)
+        kept = drop_leap_day(ds)
+        self.assertEqual(kept.sizes["time"], 4 * 365)   # exactly 4 slots gone
+        t = pd.DatetimeIndex(np.asarray(kept.time.values))
+        self.assertFalse(((t.month == 2) & (t.day == 29)).any())
+
+
+class TestModelClock(unittest.TestCase):
+    """The 365-day clock the BY_DATE nudging lookup is aligned against."""
+
+    def test_matches_real_timestamps_in_a_non_leap_year(self):
+        # `absolute_seconds_since_epoch` is calendar-agnostic real seconds, so
+        # in a non-leap year the synthetic clock IS the true axis. This is what
+        # makes the change a no-op for the 2001/2002 runs.
+        real = times_to_seconds(
+            pd.date_range("2001-01-01", periods=4 * 365, freq="6h").values)
+        clock = model_clock_seconds(2001, 4 * 365, 6)
+        np.testing.assert_array_equal(clock, real)
+
+    def test_is_uniform_regardless_of_leap_years(self):
+        # Spanning 2004 (leap): the real calendar would step an extra day at
+        # the year break, which is exactly the drift a 365_day model must not
+        # inherit.
+        clock = model_clock_seconds(2004, 4 * 365 * 2, 6)
+        np.testing.assert_array_equal(np.diff(clock), 6 * 3600.0)
+
+
+def _write_synthetic_store(path):
+    """Write an ERA5-convention zarr spanning a leap year and into the next.
+
+    Temperature encodes the source day-of-year, so a regridded sample
+    identifies the exact calendar day it came from, which is what makes the
+    pairing assertions below meaningful rather than shape checks.
+    """
+    times = pd.date_range("2004-01-01", "2005-01-10 18:00", freq="6h")
+    nlev, nlat, nlon = 3, 6, 8
+    doy = np.asarray(times.dayofyear, dtype=np.float32)
+    shape = (len(times), nlev, nlat, nlon)
+    dims = ("time", "level", "latitude", "longitude")
+
+    def const(value):
+        return dims, np.full(shape, value, dtype=np.float32)
+
+    ds = xr.Dataset(
+        {
+            "u_component_of_wind": const(10.0),
+            "v_component_of_wind": const(-3.0),
+            # 260 + day-of-year, uniform in space and height.
+            "temperature": (dims, np.broadcast_to(
+                260.0 + doy[:, None, None, None], shape).astype(np.float32)),
+            "specific_humidity": const(5e-3),      # kg/kg, raw ERA5
+        },
+        coords={"time": times,
+                "level": np.array([300.0, 500.0, 850.0])[:nlev],
+                "latitude": np.linspace(-80, 80, nlat),
+                "longitude": np.linspace(0, 315, nlon)},
+    )
+    ds.to_zarr(path)
+
+
+class TestLoadEra5Pairing(unittest.TestCase):
+    """End-to-end load: which calendar day lands in which sample slot."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.url = str(Path(cls._tmp.name) / "era5.zarr")
+        _write_synthetic_store(cls.url)
+        cls.coords = get_speedy_coords(layers=8, spectral_truncation=21)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._tmp.cleanup()
+
+    @staticmethod
+    def _doy_of(fields, k):
+        """Day-of-year encoded in sample ``k`` (uniform, so take any point)."""
+        return float(np.asarray(fields["temperature"])[k].flat[0]) - 260.0
+
+    def test_leap_day_is_skipped_in_the_sample_sequence(self):
+        # 2004 day-of-year: Feb 28 = 59, Feb 29 = 60, Mar 1 = 61. After the
+        # drop, slot 58 is Feb 28 and slot 59 must be MAR 1 -- matching the
+        # model's own day 59 on a calendar with no 29 February.
+        fields, _ = load_era5(self.coords, 2004, 70, cadence_hours=24,
+                              url=self.url)
+        self.assertEqual(self._doy_of(fields, 58), 59.0)   # 28 Feb
+        self.assertEqual(self._doy_of(fields, 59), 61.0)   # 1 Mar, not 29 Feb
+        seen = [self._doy_of(fields, k) for k in range(70)]
+        self.assertNotIn(60.0, seen, "29 February reached the model grid")
+
+    def test_clock_is_the_model_clock_not_the_gregorian_one(self):
+        _, seconds = load_era5(self.coords, 2004, 70, cadence_hours=24,
+                               url=self.url)
+        start = (pd.Timestamp("2004-01-01")
+                 - pd.Timestamp("1970-01-01")).total_seconds()
+        self.assertEqual(seconds[0], start)
+        np.testing.assert_array_equal(np.diff(seconds), 86400.0)
+        # Slot 59 is 1 March, whose true timestamp is 60 days after 1 January;
+        # on the model clock it sits at 59 days, one day earlier. That offset
+        # IS the correction -- the model calls its own day 59 "1 March" too.
+        self.assertEqual(seconds[59], start + 59 * 86400.0)
+
+    def test_span_stitches_years_without_a_step(self):
+        # 365 days of 2004 (leap day dropped) + 5 days of 2005.
+        fields, seconds = load_era5_span(self.coords, 2004, 370,
+                                         cadence_hours=24, url=self.url)
+        self.assertEqual(np.asarray(fields["temperature"]).shape[0], 370)
+        np.testing.assert_array_equal(np.diff(seconds), 86400.0)
+        # Model day 365 must be 1 January of the following year: that is the
+        # whole point of a 365-day year, and where a real Gregorian axis would
+        # instead still be sitting on 31 December 2004.
+        self.assertEqual(self._doy_of(fields, 365), 1.0)
+        # Dropping 29 February leaves days-of-year 1-59 then 61-366, so the
+        # last model day of a leap year is still 31 December (doy 366): the
+        # year stays whole, it just contains 365 slots.
+        self.assertEqual(self._doy_of(fields, 364), 366.0)   # 31 Dec 2004
+
+    def test_humidity_units_survive_the_span_path(self):
+        # The kg/kg -> g/kg conversion is the units bug; assert it holds on
+        # the multi-year path too, not just the single-year one.
+        fields, _ = load_era5_span(self.coords, 2004, 370, cadence_hours=24,
+                                   url=self.url)
+        np.testing.assert_allclose(
+            np.asarray(fields["specific_humidity"]), 5.0, rtol=1e-5)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle, FancyBboxPatch
 
-REPO = os.environ.get("M4_ROOT") or os.path.expanduser("~/reu_JKC/jax-gcm")
+# M4_ROOT points at the results mirror when one is in use; otherwise fall back
+# to this script's own directory, which is the repo root for these drivers.
+REPO = (os.environ.get("M4_ROOT") or os.environ.get("JCM_REPO")
+        or os.path.dirname(os.path.abspath(__file__)))
 IN_DIR = os.path.join(REPO, "eval_out")
 FIG_OUT = os.path.join(REPO, "figures")
 os.makedirs(FIG_OUT, exist_ok=True)
@@ -39,7 +42,8 @@ MAXSAT = 0.42                                # cap on fill saturation
 
 # ---- rows: (tag, label, training, lambda, surface taper, network inputs) ----
 # Ordered as the story runs: baseline, raw correction, the two masks/losses that
-# fixed it, then the two extra-input experiments (land mask, season).
+# fixed it, the two extra-input experiments (land mask, season), and finally the
+# one that changed the DATA rather than the model or the objective.
 ROWS = [
     ("plain",       "plain SPEEDY",       "—",             "—", "—",     "—"),
     ("base",        "+ correction (raw)", "offline + rollout",  "—", "no",         "T, q"),
@@ -50,6 +54,7 @@ ROWS = [
     ("climfm_vt",   "+ land mask",        "rollout + clim",     "1.0",    "0.7–1.0", "T, q, fmask"),
     ("climsun_vt",  "+ season (insolation)", "rollout + clim",  "1.0",    "0.7–1.0", "T, q, insol"),
     ("sunlam05_vt", "+ season, λ = 0.5", "rollout + clim", "0.5",    "0.7–1.0", "T, q, insol"),
+    ("20yr_clim_vt", "+ 20 years of data", "rollout + clim", "1.0",  "0.7–1.0", "T, q"),
 ]
 BEST = "clim_vt"
 
@@ -228,10 +233,11 @@ cap = (
     f"{plain_mb:+.2f} → {mbias.get('clim_vt', float('nan')):+.2f} K), so the reduction is real "
     "— not the poles over-warming to cancel a cold bias elsewhere. Surface accuracy and 500 hPa "
     "accuracy trade against each other along one frontier, and every lever tried lands on it: "
-    "extra inputs (land mask, season) and even weighting the loss toward mid-levels all buy "
-    "surface and pay aloft, reaching ~2.94 K surface at ~4.6-4.9 K aloft by different mechanisms. "
-    "clim_vt sits at the knee, so it stays the best all-round. Winter (DJF) is the one metric no "
-    "term beats. (An undertrained 12-start variant is omitted.)"
+    "extra inputs (land mask, season), weighting the loss toward mid-levels, and training on "
+    "twenty-one years instead of one all buy surface and pay aloft, by six unrelated mechanisms. "
+    "clim_vt sits at the knee, so it stays the best all-round. The 20-year term is the only one "
+    "also scored on years it never saw (2016-2022), where it keeps the same 3-of-5 pattern. "
+    "Winter (DJF) is the one metric no term beats. (An undertrained 12-start variant is omitted.)"
 )
 fig.text(0.5, 0.028, cap, ha="center", va="bottom", fontsize=8.4, color=MUTED, wrap=True)
 

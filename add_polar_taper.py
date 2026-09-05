@@ -16,7 +16,7 @@ import jax.numpy as jnp
 
 from jcm.physics.speedy.speedy_coords import get_speedy_coords
 from jcm.physics.bias_correction.nn_bias_correction import (
-    NNBiasCorrection, load_bias_correction, polar_taper_factor)
+    load_bias_correction, polar_taper_factor)
 
 src, dst = sys.argv[1], sys.argv[2]
 l0, l1 = float(sys.argv[3]), float(sys.argv[4])
@@ -28,14 +28,7 @@ print("latitude  deg :", np.round(np.degrees(lat), 1))
 print("taper weight  :", np.round(w, 3), " (1 = full correction, 0 = off)")
 
 base = load_bias_correction(src)
-tapered = NNBiasCorrection(
-    base.weights.get_value(),
-    base.in_mean.get_value(), base.in_std.get_value(), base.out_scale.get_value(),
-    base.correct,
-    output_cap=base.output_cap,
-    polar_taper=(l0, l1),
-    surface_taper=base.surface_taper,
-    context_features=base.context_features,
-)
+# rebuild() carries every static field across; see add_surface_taper.py.
+tapered = base.rebuild(base.weights.get_value(), polar_taper=(l0, l1))
 tapered.save(dst)
 print(f"wrote {dst}  (polar_taper=({l0}, {l1}))")

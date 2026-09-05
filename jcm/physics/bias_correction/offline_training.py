@@ -1,6 +1,6 @@
-"""Offline warm-up for the NN bias-correction term (issue #356, milestone M2).
+"""Offline warm-up for the NN bias-correction term (issue #356).
 
-M1 built the correction network as a zero-initialised, trainable no-op. M2
+The correction network starts as a zero-initialised, trainable no-op. This stage
 fits its weights offline so it stops being a no-op. The training target is the
 nudging tendency: run SPEEDY nudged toward ERA5 (``NudgingConfig.temp_humidity``
 + an ERA5 ``NudgingTarget``), then for every saved step recompute the nudge it
@@ -26,6 +26,7 @@ import numpy as np
 
 from jcm.nudging import nudging_tendency
 from jcm.physics.bias_correction.nn_bias_correction import (
+    DEFAULT_ACTIVATION,
     FIELD_ORDER,
     NNBiasCorrection,
     mlp,
@@ -155,18 +156,24 @@ def compute_norm_stats(feats, targets,
 
 
 def normalized_mse(layers, feats, targets, in_mean, in_std, out_scale,
-                   correct=("temperature", "specific_humidity")) -> float:
+                   correct=("temperature", "specific_humidity"),
+                   activation=jax.nn.tanh) -> float:
     """Mean squared error in the dimensionless target space, over ``correct``.
 
     The quantity the training minimises, evaluated on a full array (no
     minibatching). Compare a zero-initialised ``layers`` (the no-op baseline)
     against the trained one to show the offline error drop.
+
+    ``activation`` MUST match what :func:`train` used. Scoring a net under a
+    different nonlinearity than it was fitted with reports nonsense: a
+    gelu-trained 512-wide net evaluated as tanh came out at ratio 4.0, i.e.
+    four times WORSE than the no-op baseline, while its true ratio was 0.30.
     """
     nlev = feats.shape[1] // _N_FIELDS
     feats_std = (feats - in_mean) / in_std
     target_norm = targets / out_scale
     weight = jnp.asarray(corrected_feature_mask(nlev, correct), dtype=feats_std.dtype)
-    pred = jax.vmap(lambda f: mlp(f, layers))(feats_std)
+    pred = jax.vmap(lambda f: mlp(f, layers, activation))(feats_std)
     return float(jnp.sum(weight * (pred - target_norm) ** 2)
                  / (feats.shape[0] * jnp.sum(weight)))
 
@@ -174,7 +181,7 @@ def normalized_mse(layers, feats, targets, in_mean, in_std, out_scale,
 def train(layers, feats, targets, in_mean, in_std, out_scale,
           correct=("temperature", "specific_humidity"), *,
           steps: int = 2000, batch_size: int = 4096, lr: float = 1e-3,
-          key=None):
+          key=None, activation=jax.nn.tanh):
     """Fit ``layers`` to the recorded tendency with minibatch Adam.
 
     The network learns the dimensionless map (standardised state) ->
@@ -195,6 +202,11 @@ def train(layers, feats, targets, in_mean, in_std, out_scale,
         correct: variables to fit; others are masked out of the loss.
         steps, batch_size, lr: optimisation controls.
         key: PRNG key for minibatch sampling (defaults to ``key(0)``).
+        activation: hidden-layer nonlinearity, matching :func:`mlp`'s own
+            default. Exposed so an architecture sweep can vary it with the
+            training code otherwise identical; a term's saved weights carry no
+            activation, so anything other than the default is a DIAGNOSTIC
+            until :class:`NNBiasCorrection` learns to store it.
 
     Returns:
         ``(layers, history)`` where ``history`` is a list of
@@ -211,7 +223,7 @@ def train(layers, feats, targets, in_mean, in_std, out_scale,
     norm = jnp.sum(weight)
 
     def loss(layers, fb, tb):
-        pred = jax.vmap(lambda f: mlp(f, layers))(fb)
+        pred = jax.vmap(lambda f: mlp(f, layers, activation))(fb)
         return jnp.sum(weight * (pred - tb) ** 2) / (fb.shape[0] * norm)
 
     m, v = adam_init(layers)
@@ -237,7 +249,8 @@ def train(layers, feats, targets, in_mean, in_std, out_scale,
 def build_term(layers, in_mean, in_std, out_scale,
                correct=("temperature", "specific_humidity"),
                output_cap=None, polar_taper=None, surface_taper=None,
-               context_features=()) -> NNBiasCorrection:
+               context_features=(),
+               activation=DEFAULT_ACTIVATION) -> NNBiasCorrection:
     """Wrap trained ``layers`` and buffers into a live :class:`NNBiasCorrection`.
 
     Save it with ``term.save(path)`` and reload with
@@ -250,8 +263,12 @@ def build_term(layers, in_mean, in_std, out_scale,
     ``context_features`` passes through the per-column context inputs
     (``()`` = profiles only); the layers' input width must already match
     (see :func:`jcm.physics.bias_correction.nn_bias_correction.widen_first_layer`).
+    ``activation`` is the hidden-layer nonlinearity NAME and must match what
+    :func:`train` was given, or the saved term runs a different network than
+    the one that was fitted.
     """
     return NNBiasCorrection(layers, in_mean, in_std, out_scale, tuple(correct),
                             output_cap=output_cap, polar_taper=polar_taper,
                             surface_taper=surface_taper,
-                            context_features=tuple(context_features))
+                            context_features=tuple(context_features),
+                            activation=activation)

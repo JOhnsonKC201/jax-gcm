@@ -75,7 +75,7 @@ from jcm.forcing import ForcingData, make_time_series, BY_DATE
 from jcm.nudging import NudgingConfig, NudgingTarget, with_nudging
 from jcm.physics.speedy.speedy_coords import get_speedy_coords
 from jcm.physics.speedy.speedy_terms import speedy_physics
-from jcm.physics.bias_correction.era5_data import load_era5
+from jcm.physics.bias_correction.era5_data import load_era5_span
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--tag", default="windnudge")
@@ -211,24 +211,6 @@ def on_model_grid(da, like):
     return out.assign_coords(lon=like.lon)
 
 
-def load_era5_span(n_days, *, cadence_hours=6):
-    """Load ERA5 across a year boundary; load_era5 covers one calendar year.
-
-    A 450-day run from 1 January runs into the following year, so the target
-    has to be stitched. Both years here are non-leap, which is what the
-    model's 365_day calendar needs.
-    """
-    parts, remaining, year = [], int(n_days), START_YEAR
-    while remaining > 0:
-        take = min(remaining, 365)
-        parts.append(load_era5(coords, year, take, cadence_hours=cadence_hours))
-        remaining -= take
-        year += 1
-    fields = {k: np.concatenate([p[0][k] for p in parts], axis=0)
-              for k in parts[0][0]}
-    return fields, np.concatenate([p[1] for p in parts])
-
-
 def run_config(label, physics, forcing):
     print("running: %s ..." % label, flush=True)
     model = Model(coords=coords, terrain=terrain, physics=physics,
@@ -245,7 +227,8 @@ def run_config(label, physics, forcing):
 
 # --- the winds-nudged run -----------------------------------------------------
 # A couple of days of margin so the last model step still finds a target slot.
-fields, time_seconds = load_era5_span(int(TOTAL_DAYS) + 3)
+fields, time_seconds = load_era5_span(coords, START_YEAR,
+                                      int(TOTAL_DAYS) + 3, cadence_hours=6)
 target = NudgingTarget(**{
     k: make_time_series(jnp.asarray(v), jnp.asarray(time_seconds),
                         align_mode=BY_DATE)
@@ -258,23 +241,34 @@ print("era5 target: %d slots (+%.0fs)"
 # rather than to circulation error.
 config = NudgingConfig.winds_only(nlev, tau_seconds=a.tau_hours * 3600.0,
                                   pbl_levels=a.pbl_levels)
-probe_fields = run_config(
-    "winds nudged, T/q free (tau %gh, pbl_levels %d)"
-    % (a.tau_hours, a.pbl_levels),
-    with_nudging(speedy_physics(), config),
-    base_forcing.replace(nudging_target=target))
-
 probe_path = os.path.join(OUT_DIR, f"eval_fields_{a.tag}.nc")
-xr.Dataset({k: v.reset_coords(drop=True) for k, v in probe_fields.items()}
-           ).to_netcdf(probe_path)
-print("wrote", probe_path, flush=True)
+if os.path.exists(probe_path):
+    # The wind-nudged run is deterministic given the same tau and pbl_levels,
+    # so re-running it while iterating on --sso just costs five minutes.
+    # Delete the file (or pass a different --tag) to force a rebuild.
+    probe_fields = {k: v for k, v in xr.open_dataset(probe_path).items()}
+    print("winds-nudged run loaded from %s" % probe_path, flush=True)
+else:
+    probe_fields = run_config(
+        "winds nudged, T/q free (tau %gh, pbl_levels %d)"
+        % (a.tau_hours, a.pbl_levels),
+        with_nudging(speedy_physics(), config),
+        base_forcing.replace(nudging_target=target))
+    xr.Dataset({k: v.reset_coords(drop=True) for k, v in probe_fields.items()}
+               ).to_netcdf(probe_path)
+    print("wrote", probe_path, flush=True)
 
 runs = [("winds nudged", probe_fields)]
 
 if a.sso:
     # MoistAirColumnState supplies pressure_full/pressure_half/height_full,
-    # which LottMillerSso requires and no SPEEDY term provides. It declares
-    # requires=() and handles SigmaCoordinates, so it composes onto SPEEDY.
+    # which LottMillerSso requires and no SPEEDY term provides.
+    #
+    # Note SPEEDY cannot be run column-vectorized to suit LottMillerSso:
+    # speedy_shortwave.get_zonal_average_fields computes ZONAL averages and so
+    # genuinely needs the (kx, ix, il) grid, since flattening the horizontal
+    # destroys the longitude axis it averages over. LottMillerSso is instead
+    # rank-agnostic as of the fix in its __call__, so it composes directly.
     from jcm.physics.diagnostics.moist_air_state import MoistAirColumnState
     from jcm.physics.gravity_waves.sso.lott_miller import LottMillerSso
     sso_fields = run_config(
@@ -328,7 +322,32 @@ U_ROWS = [("u_jet_annual", "era5_u200", "u 200hPa annual", "m/s"),
           ("u_jet_djf", "era5_u200_djf", "u 200hPa DJF", "m/s"),
           ("u_low_annual", "era5_u850", "u 850hPa annual", "m/s")]
 
-# plain_fields comes from the cached m4_eval run, which scored no winds.
+# m4_eval.py's config_fields computes only T and q, so its cached
+# eval_fields_plain.nc never contains winds -- deleting it and re-running
+# m4_eval would destroy the canonical baseline and STILL produce no wind
+# column. The free-run winds have to be computed here instead. It costs one
+# extra plain SPEEDY run (~2 min) and it is what makes the nudge verifiable:
+# without u at 200 hPa there is no way to tell "the circulation was pinned and
+# the T/q bias survived anyway" from "the nudge silently did nothing".
+if "u_jet_annual" not in plain_fields:
+    print("\ncached plain run has no winds (m4_eval scores only T/q); "
+          "running plain SPEEDY here to get them ...", flush=True)
+    plain_wind_path = os.path.join(OUT_DIR, "eval_fields_plain_winds.nc")
+    if os.path.exists(plain_wind_path):
+        extra = {k: v for k, v in xr.open_dataset(plain_wind_path).items()}
+        print("  loaded from %s" % plain_wind_path, flush=True)
+    else:
+        extra = run_config("plain SPEEDY (for wind baseline)",
+                           speedy_physics(), base_forcing)
+        xr.Dataset({k: v.reset_coords(drop=True) for k, v in extra.items()}
+                   ).to_netcdf(plain_wind_path)
+        print("  wrote %s" % plain_wind_path, flush=True)
+    # Only the wind fields are taken; the T/q columns stay on the canonical
+    # cached run so every number here remains comparable to the scorecard.
+    for key in ("u_jet_annual", "u_jet_djf", "u_low_annual"):
+        if key in extra:
+            plain_fields[key] = extra[key]
+
 have_plain_winds = "u_jet_annual" in plain_fields
 
 print("\n%s" % ("=" * 88))
@@ -351,10 +370,12 @@ for label, f in runs:
               % (name, unit, free_rms, run_rms, frac))
 
 if not have_plain_winds:
-    print("\nNOTE: the cached eval_fields_plain.nc has no wind fields, so the")
-    print("free-run wind column is missing. Delete it and re-run m4_eval.py to")
-    print("populate wind metrics for the baseline -- without them the nudge")
-    print("cannot be verified and a null T/q result is uninterpretable.")
+    print("\nNOTE: no free-run wind baseline, so the nudge could not be")
+    print("verified and the T/q rows above are NOT interpretable: a null")
+    print("result is indistinguishable from a nudge that did nothing.")
+    print("Do NOT delete eval_fields_plain.nc to fix this -- m4_eval.py scores")
+    print("no winds either, so that would destroy the canonical baseline for")
+    print("nothing. This script computes the wind baseline itself.")
 
 print("\nRead it this way:")
 print("  u 200hPa f near 1  -> the nudge really did pin the circulation, so")

@@ -14,7 +14,7 @@ import jax.numpy as jnp
 
 from jcm.physics.speedy.speedy_coords import get_speedy_coords
 from jcm.physics.bias_correction.nn_bias_correction import (
-    NNBiasCorrection, load_bias_correction, surface_taper_factor)
+    load_bias_correction, surface_taper_factor)
 
 src, dst = sys.argv[1], sys.argv[2]
 s0, s1 = float(sys.argv[3]), float(sys.argv[4])
@@ -26,14 +26,9 @@ print("sigma centres :", np.round(sig, 3))
 print("T taper weight:", np.round(w, 3), " (1 = full correction, 0 = off)")
 
 base = load_bias_correction(src)
-tapered = NNBiasCorrection(
-    base.weights.get_value(),
-    base.in_mean.get_value(), base.in_std.get_value(), base.out_scale.get_value(),
-    base.correct,
-    output_cap=base.output_cap,
-    polar_taper=base.polar_taper,
-    surface_taper=(s0, s1),
-    context_features=base.context_features,
-)
+# rebuild() carries every static field across, so this script cannot drop one
+# the way hand-listing them did: it silently lost `activation` (a gelu term
+# came back as tanh) until that was caught.
+tapered = base.rebuild(base.weights.get_value(), surface_taper=(s0, s1))
 tapered.save(dst)
 print(f"wrote {dst}  (surface_taper=({s0}, {s1}))")

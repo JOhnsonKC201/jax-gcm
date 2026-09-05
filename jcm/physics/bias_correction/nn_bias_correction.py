@@ -155,21 +155,67 @@ def state_to_features(state) -> jnp.ndarray:
 
 
 # Per-column context features the network can read alongside the profiles.
-# Each is pre-normalised to O(1) here, so the M2 in_mean/in_std buffers (which
+# Each is pre-normalised to O(1) here, so the in_mean/in_std buffers (which
 # cover only the 4*nlev profile block) never need to change.
 #
-# APPEND-ONLY. `finetune_climatology.py` re-derives a term's feature order by
-# filtering this tuple, and `widen_first_layer` can only add kernel rows at the
+# APPEND-ONLY. A term's feature order is re-derived by filtering this tuple
+# (training drivers do this when they add a feature to an existing term; see
+# `remap_first_layer`), and `widen_first_layer` can only add kernel rows at the
 # bottom. Inserting a name in the middle would reorder the features of an
 # already-trained term without moving its weights, silently pairing each input
 # with the wrong row.
-CONTEXT_FEATURES = ("fmask", "orog", "sin_lat", "cos_lat", "ps", "insol")
+CONTEXT_FEATURES = ("fmask", "orog", "sin_lat", "cos_lat", "ps", "insol",
+                    "sice", "snowc", "stl", "soilw")
+
+# Hidden-layer nonlinearities, keyed by name because a saved term stores the
+# NAME: a .npz cannot hold a Python callable, and a term whose activation is
+# implicit would silently run under whatever the default happened to be when it
+# was reloaded. `tanh` is the shipped default and every artifact predating this
+# registry is tanh by construction.
+#
+# tanh is a poor default here and was never varied: at 512 wide / 8000 offline
+# steps it scores held-out 0.3422 against gelu's 0.3087, and the test suite
+# already documents raw T ~ 250 saturating the first tanh exactly (tanh' == 0 in
+# float32) so that ALL first-layer gradients vanish.
+ACTIVATIONS = {
+    "tanh": jax.nn.tanh,
+    "relu": jax.nn.relu,
+    "gelu": jax.nn.gelu,
+    "swish": jax.nn.swish,
+    "softplus": jax.nn.softplus,
+}
+DEFAULT_ACTIVATION = "tanh"
+
+
+
+# Time-varying SURFACE STATE, read from the model's own boundary conditions.
+# ERA5 itself is not available in a free run, so these are the runnable form of
+# "give the network the land fields": the same quantities, from the forcing the
+# model already carries. Each maps to (forcing field, scale, offset) chosen to
+# land the feature near O(1) with roughly zero mean, as the others are.
+#
+# `sice` is the direct answer to why `fmask` failed. A static land mask calls
+# winter sea ice "ocean" exactly where the DJF bias lives, while sea-ice
+# fraction says it is frozen -- which is the surface state the diagnosis said
+# was missing, rather than land identity.
+_SURFACE_FEATURES = {
+    # fraction in [0, 1] -> centred
+    "sice": ("sice_am", 1.0, -0.5),
+    # snow depth in mm; 100 mm is a deep pack, so this saturates sensibly
+    "snowc": ("snowc_am", 1.0 / 100.0, -0.5),
+    # land surface temperature in K, centred on freezing and scaled by a
+    # typical seasonal swing
+    "stl": ("stl_am", 1.0 / 30.0, -273.15 / 30.0),
+    # soil wetness, already O(1)
+    "soilw": ("soilw_am", 1.0, -0.5),
+}
 
 
 def build_context(state, features: tuple[str, ...], terrain=None,
                   lat: jnp.ndarray | None = None,
                   speedy_coords=None,
-                  tyear: jnp.ndarray | None = None) -> jnp.ndarray:
+                  tyear: jnp.ndarray | None = None,
+                  forcing=None) -> jnp.ndarray:
     """Assemble per-column context features as ``(ncols, len(features))``.
 
     The near-surface temperature pattern is set by things a single column
@@ -206,6 +252,10 @@ def build_context(state, features: tuple[str, ...], terrain=None,
         speedy_coords: :class:`SpeedyCoords`, needed by ``insol``.
         tyear: fraction of the year in [0, 1), needed by ``insol``. Read from
             ``forcing.solar.tyear``, which the model repopulates every step.
+        forcing: :class:`ForcingData`, needed by the surface-state features in
+            :data:`_SURFACE_FEATURES` (``sice``, ``snowc``, ``stl``,
+            ``soilw``). Like ``insol`` these vary in time, because
+            ``ForcingData.select`` repopulates them every step.
 
     """
     horiz = state.temperature.shape[1:]
@@ -230,6 +280,13 @@ def build_context(state, features: tuple[str, ...], terrain=None,
                 raise ValueError(
                     "context feature 'insol' needs `tyear` and `speedy_coords`")
             cols.append(col(solar(tyear, speedy_coords) / solc - 1.0))
+        elif name in _SURFACE_FEATURES:
+            if forcing is None:
+                raise ValueError(
+                    f"context feature {name!r} needs `forcing`")
+            field, scale, offset = _SURFACE_FEATURES[name]
+            cols.append(col(jnp.asarray(getattr(forcing, field)) * scale
+                            + offset))
         else:
             raise ValueError(f"unknown context feature: {name!r}")
     return jnp.stack(cols, axis=1)
@@ -250,6 +307,41 @@ def widen_first_layer(layers: Sequence[DenseWeights],
     widened = DenseWeights(jnp.concatenate([first.kernel, pad], axis=0),
                            first.bias)
     return (widened,) + tuple(layers[1:])
+
+
+def remap_first_layer(layers: Sequence[DenseWeights], n_profile: int,
+                      old_names: Sequence[str],
+                      new_names: Sequence[str]) -> tuple[DenseWeights, ...]:
+    """Move each named context row to its position in ``new_names``.
+
+    :func:`widen_first_layer` can only append at the bottom, which is correct
+    only when the new layout is the old one plus a suffix. Context order is
+    re-derived by filtering :data:`CONTEXT_FEATURES`, so a feature that sorts
+    EARLIER in the registry than one already present shifts every later row:
+    warm-starting ``("insol",)`` with ``--context fmask`` gives the layout
+    ``("fmask", "insol")`` while the trained ``insol`` row is still sitting at
+    the first context slot, silently feeding it to ``fmask``. Keying the copy
+    by name instead of position makes any layout change safe, including
+    reorders and inserts.
+
+    Rows named in ``new_names`` but not ``old_names`` are left at zero, so the
+    result is still bit-identical to the warm start until training moves them.
+    """
+    first = layers[0]
+    if first.kernel.shape[0] != n_profile + len(old_names):
+        raise ValueError(
+            f"first kernel has {first.kernel.shape[0]} rows, expected "
+            f"{n_profile} profile + {len(old_names)} context "
+            f"{tuple(old_names)}")
+
+    kernel = jnp.zeros((n_profile + len(new_names), first.kernel.shape[1]),
+                       first.kernel.dtype)
+    kernel = kernel.at[:n_profile].set(first.kernel[:n_profile])
+    for i, name in enumerate(old_names):
+        if name in new_names:
+            kernel = kernel.at[n_profile + new_names.index(name)].set(
+                first.kernel[n_profile + i])
+    return (DenseWeights(kernel, first.bias),) + tuple(layers[1:])
 
 
 def polar_taper_factor(latitudes_rad: jnp.ndarray,
@@ -327,6 +419,7 @@ def bias_correction_tendency(
     taper: jnp.ndarray | None = None,
     t_level_weight: jnp.ndarray | None = None,
     context: jnp.ndarray | None = None,
+    activation=None,
 ) -> PhysicsTendency:
     """State-dependent correction tendency, computed per column.
 
@@ -379,7 +472,8 @@ def bias_correction_tendency(
         # profile-only in_mean/in_std buffers.
         feats = jnp.concatenate([feats, context], axis=1)
 
-    out = jax.vmap(lambda f: mlp(f, layers))(feats)  # (ncols, 4*nlev), dimensionless
+    act = ACTIVATIONS[DEFAULT_ACTIVATION] if activation is None else activation
+    out = jax.vmap(lambda f: mlp(f, layers, act))(feats)  # (ncols, 4*nlev), dimensionless
     if output_cap is not None:
         # Static Python branch: output_cap is trace-time config, not data.
         out = output_cap * jnp.tanh(out / output_cap)
@@ -448,7 +542,8 @@ class NNBiasCorrection(PhysicsTerm):
                  output_cap: float | None = None,
                  polar_taper: tuple[float, float] | None = None,
                  surface_taper: tuple[float, float] | None = None,
-                 context_features: tuple[str, ...] = ()):
+                 context_features: tuple[str, ...] = (),
+                 activation: str = DEFAULT_ACTIVATION):
         """Hold trainable weights and frozen normalisation buffers.
 
         Args:
@@ -483,6 +578,13 @@ class NNBiasCorrection(PhysicsTerm):
         self.surface_taper = (None if surface_taper is None
                               else (float(surface_taper[0]), float(surface_taper[1])))
         self.context_features = tuple(context_features)
+        if activation not in ACTIVATIONS:
+            raise ValueError(f"unknown activation {activation!r}; "
+                             f"choose from {sorted(ACTIVATIONS)}")
+        # Stored as a name so `save` can round-trip it; resolved to the callable
+        # once here rather than per call.
+        self.activation = activation
+        self._activation_fn = ACTIVATIONS[activation]
         # The (nlat,) taper/latitude buffers are created only in cache_coords
         # (mirroring HeldSuarezPhysics): pre-declaring them here as None would
         # pin them as static nnx attributes and reject the later nnx.Variable
@@ -551,10 +653,16 @@ class NNBiasCorrection(PhysicsTerm):
             # doubles never need a populated forcing.
             tyear = (forcing.solar.tyear
                      if "insol" in self.context_features else None)
+            # Same reasoning for the surface-state features: only reach into
+            # `forcing` when one was actually requested, so context-less terms
+            # and the test doubles never need a populated forcing.
+            surface_forcing = (
+                forcing if any(f in _SURFACE_FEATURES
+                               for f in self.context_features) else None)
             context = build_context(state, self.context_features,
                                     terrain=terrain, lat=self._lat_value(),
                                     speedy_coords=self._speedy_coords_value(),
-                                    tyear=tyear)
+                                    tyear=tyear, forcing=surface_forcing)
         tend = bias_correction_tendency(
             state,
             self.weights.get_value(),
@@ -566,8 +674,53 @@ class NNBiasCorrection(PhysicsTerm):
             taper=self._taper_value(),
             t_level_weight=self._surface_taper_value(),
             context=context,
+            activation=self._activation_fn,
         )
         return tend, diagnostics
+
+    def config(self) -> dict:
+        """Every static (non-array) constructor argument, as kwargs.
+
+        Static config is hand-listed at each of the five places that rebuild a
+        term from a warm start, and dropping one there is silent: the rebuilt
+        term simply runs with the default. That has bitten three separate
+        times -- `activation` reset to tanh at every stage, `polar_taper` and
+        `surface_taper` lost in the rollout driver, and the taper scripts
+        rebuilding without either. Pairing this with :meth:`rebuild` makes the
+        config travel as one object so a new field cannot be forgotten at one
+        site and kept at the others.
+
+        Array state (weights and the normalisation buffers) is deliberately
+        excluded: those are what a caller is replacing.
+        """
+        return {
+            "correct": self.correct,
+            "output_cap": self.output_cap,
+            "polar_taper": self.polar_taper,
+            "surface_taper": self.surface_taper,
+            "context_features": self.context_features,
+            "activation": self.activation,
+        }
+
+    def rebuild(self, layers, in_mean=None, in_std=None, out_scale=None,
+                **overrides) -> "NNBiasCorrection":
+        """Return a new term with ``layers`` and this config, plus ``overrides``.
+
+        Buffers default to this term's, so a stage that only trains weights
+        does not have to restate them.
+        """
+        cfg = self.config()
+        unknown = set(overrides) - set(cfg)
+        if unknown:
+            raise ValueError(f"unknown config field(s) {sorted(unknown)}; "
+                             f"choose from {sorted(cfg)}")
+        cfg.update(overrides)
+        return NNBiasCorrection(
+            layers,
+            self.in_mean.get_value() if in_mean is None else in_mean,
+            self.in_std.get_value() if in_std is None else in_std,
+            self.out_scale.get_value() if out_scale is None else out_scale,
+            **cfg)
 
     def save(self, path) -> None:
         """Write the weights and normalisation buffers to ``path`` (.npz).
@@ -582,7 +735,7 @@ class NNBiasCorrection(PhysicsTerm):
             arrays[f"bias_{i}"] = np.asarray(w.bias)
         if self.output_cap is not None:
             # Written only when set, so files from cap-less terms (and the
-            # M1/M2 artifacts) keep their exact old format.
+            # pre-context artifacts) keep their exact old format.
             arrays["output_cap"] = np.float64(self.output_cap)
         if self.polar_taper is not None:
             # Same guard: taper-less terms keep their exact old format.
@@ -593,6 +746,10 @@ class NNBiasCorrection(PhysicsTerm):
         if self.context_features:
             # Same guard: context-less terms keep their exact old format.
             arrays["context_features"] = "|".join(self.context_features)
+        if self.activation != DEFAULT_ACTIVATION:
+            # Same guard: every artifact predating this key is tanh, so a
+            # tanh term's file stays byte-identical to the old format.
+            arrays["activation"] = self.activation
         np.savez(
             path,
             n_layers=len(layers),
@@ -626,6 +783,10 @@ class NNBiasCorrection(PhysicsTerm):
         # Absent in files saved before context features existed: profiles only.
         ctx_str = str(data["context_features"]) if "context_features" in data else ""
         context_features = tuple(ctx_str.split("|")) if ctx_str else ()
+        # Absent in every artifact predating the activation registry, and all of
+        # those are tanh by construction.
+        activation = (str(data["activation"]) if "activation" in data
+                      else DEFAULT_ACTIVATION)
         return cls(layers,
                    jnp.asarray(data["in_mean"]),
                    jnp.asarray(data["in_std"]),
@@ -634,7 +795,8 @@ class NNBiasCorrection(PhysicsTerm):
                    output_cap=cap,
                    polar_taper=taper,
                    surface_taper=surface_taper,
-                   context_features=context_features)
+                   context_features=context_features,
+                   activation=activation)
 
 
 def make_bias_correction(
@@ -649,6 +811,7 @@ def make_bias_correction(
     polar_taper: tuple[float, float] | None = None,
     surface_taper: tuple[float, float] | None = None,
     context_features: tuple[str, ...] = (),
+    activation: str = DEFAULT_ACTIVATION,
 ) -> NNBiasCorrection:
     """Build an :class:`NNBiasCorrection` with default (placeholder) buffers.
 
@@ -686,7 +849,7 @@ def make_bias_correction(
     n_in = n_io + len(context_features)
     layers = init_mlp(key, (n_in, *hidden, n_io), zero_last_layer=zero_last_layer)
 
-    # Placeholders. M2 replaces these with real climatological statistics from
+    # Placeholders. The offline stage replaces these with real climatological statistics from
     # a nudged-to-ERA5 run. Identity normalisation and a ~1/day output scale
     # are harmless while the output layer is zero.
     in_mean = jnp.zeros(n_io)
@@ -696,7 +859,8 @@ def make_bias_correction(
     return NNBiasCorrection(layers, in_mean, in_std, out_scale, correct,
                             output_cap=output_cap, polar_taper=polar_taper,
                             surface_taper=surface_taper,
-                            context_features=context_features)
+                            context_features=context_features,
+                            activation=activation)
 
 
 def load_bias_correction(path) -> NNBiasCorrection:

@@ -1,7 +1,7 @@
 """Hand-rolled Adam and gradient clipping shared by the bias-correction trainers.
 
-The repo deliberately carries no optax dependency, so the M2 offline trainer
-rolled its own Adam. M3's online trainer needs the identical update plus
+The repo deliberately carries no optax dependency, so the offline trainer
+rolled its own Adam. The online trainer needs the identical update plus
 global-norm clipping (backprop through a rollout produces occasional gradient
 spikes the offline problem never sees), so the optimizer math lives here once
 instead of twice. Everything is a pure function over pytrees, safe under
@@ -38,7 +38,17 @@ def adam_update(params, grads, m, v, t, lr, *,
         params, grads: parameter pytree and its gradient.
         m, v: first/second moments from :func:`adam_init` (or a prior step).
         t: 1-based step counter (float array so it traces under jit).
-        lr: learning rate.
+        lr: learning rate. Either a scalar, or a pytree with the same
+            structure as ``params`` giving a PER-PARAMETER rate. The
+            per-parameter form exists because Adam's step size is bounded by
+            ``lr`` regardless of gradient magnitude, so a freshly widened
+            zero row cannot travel further than ``updates * lr`` no matter how
+            informative its input is. At the shipped climatology budget
+            (210 updates, lr 2.5e-5) that ceiling is 5.3e-3 against a Glorot
+            scale of 8.3e-2, and the two shipped context terms landed at
+            3.4e-4 and 3.0e-4: about 0.4% of Glorot, small enough that the
+            input is numerically inert. A masked rate lets new rows train at
+            their own speed without disturbing the converged weights.
         b1, b2, eps: standard Adam constants.
 
     Returns:
@@ -47,9 +57,16 @@ def adam_update(params, grads, m, v, t, lr, *,
     """
     m = jtu.tree_map(lambda a, g: b1 * a + (1 - b1) * g, m, grads)
     v = jtu.tree_map(lambda a, g: b2 * a + (1 - b2) * g ** 2, v, grads)
-    scale = lr * jnp.sqrt(1 - b2 ** t) / (1 - b1 ** t)
-    params = jtu.tree_map(
-        lambda p, mm, vv: p - scale * mm / (jnp.sqrt(vv) + eps), params, m, v)
+    bias_corr = jnp.sqrt(1 - b2 ** t) / (1 - b1 ** t)
+    if jtu.tree_structure(lr) == jtu.tree_structure(params):
+        params = jtu.tree_map(
+            lambda p, mm, vv, ll: p - ll * bias_corr * mm / (jnp.sqrt(vv) + eps),
+            params, m, v, lr)
+    else:
+        # Scalar path, kept exactly as it was so existing runs are unchanged.
+        scale = lr * bias_corr
+        params = jtu.tree_map(
+            lambda p, mm, vv: p - scale * mm / (jnp.sqrt(vv) + eps), params, m, v)
     return params, m, v
 
 

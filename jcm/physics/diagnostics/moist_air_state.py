@@ -117,11 +117,22 @@ class MoistAirColumnState(PhysicsTerm):
 
         surface_pressure = state.normalized_surface_pressure * p0  # Pa
         # Hybrid-coordinate pressure: works for pure sigma (a=0) too.
+        #
+        # Reshape the vertical coefficients against however many horizontal
+        # axes the host actually has, rather than assuming exactly one. The
+        # old `a_full[:, None] + b_full[:, None] * sp[None, :]` only broadcast
+        # for a column-vectorized (kx, ncols) layout; on a whole (kx, nlon,
+        # nlat) grid it raised. Every existing caller runs column-vectorized,
+        # which is why that went unnoticed until this term was composed onto
+        # SPEEDY. See the broadcasting-native convention in CLAUDE.md.
+        vshape = (-1,) + (1,) * surface_pressure.ndim
         pressure_full = (
-            a_full[:, None] + b_full[:, None] * surface_pressure[None, :]
+            a_full.reshape(vshape) + b_full.reshape(vshape)
+            * surface_pressure[jnp.newaxis]
         )
         pressure_half = (
-            a_half[:, None] + b_half[:, None] * surface_pressure[None, :]
+            a_half.reshape(vshape) + b_half.reshape(vshape)
+            * surface_pressure[jnp.newaxis]
         )
 
         height_full = state.geopotential / physical_constants.grav

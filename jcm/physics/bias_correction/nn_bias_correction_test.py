@@ -1,4 +1,4 @@
-"""Tests for the NN bias-correction PhysicsTerm (issue #356, milestone M1).
+"""Tests for the NN bias-correction PhysicsTerm (issue #356).
 
 Covers: the MLP building blocks, the zero-init no-op, output shapes and the
 ``correct`` subset, broadcasting-native behaviour across horizontal layouts,
@@ -7,14 +7,19 @@ weights), composition into ``speedy_physics()``, a no-op-vs-plain-SPEEDY
 check at the physics-tendency level, and JIT compatibility.
 """
 
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
+
+import functools
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from flax import nnx
+from jax.test_util import check_jvp, check_vjp
 
 from jcm.physics.bias_correction.nn_bias_correction import (
     CONTEXT_FEATURES,
@@ -25,9 +30,11 @@ from jcm.physics.bias_correction.nn_bias_correction import (
     bias_correction_tendency,
     build_context,
     polar_taper_factor,
+    remap_first_layer,
     widen_first_layer,
     NNBiasCorrection,
     make_bias_correction,
+    load_bias_correction,
 )
 from jcm.physics.radiation.speedy_shortwave import solar
 from jcm.physics.speedy.physical_constants import solc
@@ -483,6 +490,130 @@ class TestContextFeatures(unittest.TestCase):
             jnp.concatenate([x, ctx], axis=1))
         np.testing.assert_array_equal(np.asarray(y_orig), np.asarray(y_wide))
 
+    def test_config_covers_every_static_init_argument(self):
+        # The guard that makes config()/rebuild() worth having. Adding a
+        # constructor field and forgetting it in config() would silently
+        # reintroduce exactly the drop-on-rebuild bug this pair exists to
+        # prevent, and no behavioural test would catch it because the rebuilt
+        # term would just use the default.
+        import inspect
+        params = inspect.signature(NNBiasCorrection.__init__).parameters
+        array_args = {"self", "layers", "in_mean", "in_std", "out_scale"}
+        static = {n for n in params if n not in array_args}
+        term = make_bias_correction(nlev=8, hidden=(16, 16))
+        self.assertEqual(set(term.config()), static)
+
+    def test_rebuild_preserves_config(self):
+        term = make_bias_correction(
+            nlev=8, hidden=(16, 16), activation="gelu",
+            context_features=("insol",), surface_taper=(0.7, 1.0),
+            polar_taper=(60.0, 80.0), output_cap=3.0)
+        clone = term.rebuild(term.weights.get_value())
+        self.assertEqual(clone.config(), term.config())
+
+    def test_rebuild_applies_overrides(self):
+        term = make_bias_correction(nlev=8, hidden=(16, 16))
+        clone = term.rebuild(term.weights.get_value(),
+                             surface_taper=(0.7, 1.0))
+        self.assertEqual(clone.surface_taper, (0.7, 1.0))
+        self.assertIsNone(term.surface_taper)          # original untouched
+        self.assertEqual(clone.activation, term.activation)
+
+    def test_rebuild_rejects_an_unknown_field(self):
+        # A typo'd override must fail loudly rather than being ignored, which
+        # is the failure mode of passing kwargs straight to a constructor.
+        term = make_bias_correction(nlev=8, hidden=(16, 16))
+        with self.assertRaises(ValueError):
+            term.rebuild(term.weights.get_value(), surfce_taper=(0.7, 1.0))
+
+    def test_tanh_term_writes_no_activation_key(self):
+        # Backward compatibility: tanh is the default and every artifact that
+        # predates the registry is tanh, so a tanh term's file must stay
+        # byte-identical in key set to the old format or old readers break.
+        term = make_bias_correction(nlev=8, hidden=(16, 16))
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "t.npz")
+            term.save(path)
+            self.assertNotIn("activation", set(np.load(path).files))
+
+    def test_activation_round_trips_and_is_the_only_added_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            tanh_p = os.path.join(d, "tanh.npz")
+            gelu_p = os.path.join(d, "gelu.npz")
+            make_bias_correction(nlev=8, hidden=(16, 16)).save(tanh_p)
+            make_bias_correction(nlev=8, hidden=(16, 16),
+                                 activation="gelu").save(gelu_p)
+            keys_t = set(np.load(tanh_p).files)
+            keys_g = set(np.load(gelu_p).files)
+            self.assertEqual(keys_g - keys_t, {"activation"})
+            self.assertEqual(load_bias_correction(gelu_p).activation, "gelu")
+            self.assertEqual(load_bias_correction(tanh_p).activation, "tanh")
+
+    def test_file_without_activation_key_loads_as_tanh(self):
+        # The inference every pre-registry artifact depends on.
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "old.npz")
+            make_bias_correction(nlev=8, hidden=(16, 16)).save(path)
+            self.assertEqual(load_bias_correction(path).activation, "tanh")
+
+    def test_activation_actually_changes_the_output(self):
+        # Guards against the flag being stored but never reaching the forward
+        # pass, which would make every activation experiment silently a tanh
+        # run.
+        key = jax.random.key(0)
+        kw = dict(nlev=8, hidden=(16, 16), key=key, zero_last_layer=False)
+        t = make_bias_correction(**kw)
+        g = make_bias_correction(**kw, activation="gelu")
+        state = _state((8, 4, 3), jax.random.key(7))
+        out_t, _ = t(state, {}, None, None)
+        out_g, _ = g(state, {}, None, None)
+        self.assertFalse(np.allclose(np.asarray(out_t.temperature),
+                                     np.asarray(out_g.temperature)))
+
+    def test_unknown_activation_raises(self):
+        with self.assertRaises(ValueError):
+            make_bias_correction(nlev=8, hidden=(16, 16), activation="selu")
+
+    def test_remap_first_layer_agrees_with_widen_on_a_pure_append(self):
+        # Appending a suffix is the case every shipped term actually used, so
+        # the new path has to reproduce widen_first_layer exactly there.
+        # Kernel is 24 profile rows + 1 context row ("insol").
+        layers = init_mlp(jax.random.key(3), (25, 16, 24), zero_last_layer=False)
+
+        widened = widen_first_layer(layers, 1)
+        remapped = remap_first_layer(layers, 24, ("insol",), ("insol", "sice"))
+
+        np.testing.assert_array_equal(np.asarray(remapped[0].kernel),
+                                      np.asarray(widened[0].kernel))
+        np.testing.assert_array_equal(np.asarray(remapped[0].bias),
+                                      np.asarray(widened[0].bias))
+
+    def test_remap_first_layer_survives_a_mid_tuple_insert(self):
+        # The bug this replaces: context order is re-derived by filtering
+        # CONTEXT_FEATURES, so adding `fmask` to a term trained with `insol`
+        # yields ("fmask", "insol") -- a REORDER, not an append. Appending a
+        # zero row at the bottom would leave the trained insol weights feeding
+        # fmask. Keyed by name, insol keeps its own row.
+        layers = init_mlp(jax.random.key(3), (25, 16, 24), zero_last_layer=False)
+        insol_row = np.asarray(layers[0].kernel[24]).copy()
+
+        out = remap_first_layer(layers, 24, ("insol",), ("fmask", "insol"))
+
+        self.assertEqual(out[0].kernel.shape, (26, 16))
+        # insol moved to slot 1, and slot 0 (the new fmask) is still zero.
+        np.testing.assert_array_equal(np.asarray(out[0].kernel[25]), insol_row)
+        np.testing.assert_array_equal(np.asarray(out[0].kernel[24]),
+                                      np.zeros(16, dtype=insol_row.dtype))
+        np.testing.assert_array_equal(np.asarray(out[0].kernel[:24]),
+                                      np.asarray(layers[0].kernel[:24]))
+
+    def test_remap_first_layer_rejects_a_wrong_row_count(self):
+        # Silent mislabelling is the failure mode being designed out, so a
+        # layout that does not match the kernel must raise rather than pad.
+        layers = init_mlp(jax.random.key(3), (25, 16, 24), zero_last_layer=False)
+        with self.assertRaises(ValueError):
+            remap_first_layer(layers, 24, ("insol", "sice"), ("insol",))
+
     def test_widened_term_matches_unwidened_term(self):
         # Same guarantee at the term level, through cache_coords and __call__.
         layers = init_mlp(jax.random.key(6), (24, 16, 24),
@@ -697,11 +828,19 @@ class TestInsolationContext(unittest.TestCase):
         self.assertEqual(loaded.weights.get_value()[0].kernel.shape[0],
                          4 * self.nlev + 1)
 
-    def test_is_appended_last_in_the_whitelist(self):
-        # widen_first_layer can only add kernel rows at the bottom, and
-        # finetune_climatology re-derives feature order by filtering this
-        # tuple, so a new name must never be inserted mid-tuple.
-        self.assertEqual(CONTEXT_FEATURES[-1], "insol")
+    def test_is_appended_after_the_original_features(self):
+        # widen_first_layer can only add kernel rows at the bottom, and a
+        # term's feature order is re-derived by filtering this tuple.
+        # Filtering preserves relative order, so APPENDING a new name is safe
+        # but INSERTING one mid-tuple silently pairs every later feature with
+        # the wrong kernel row of an already-trained term.
+        #
+        # The invariant is therefore the prefix, not that any one name is
+        # last: everything up to and including insol must keep its position.
+        self.assertEqual(
+            CONTEXT_FEATURES[:6],
+            ("fmask", "orog", "sin_lat", "cos_lat", "ps", "insol"))
+        self.assertEqual(CONTEXT_FEATURES.index("insol"), 5)
 
 
 class TestGradientFlow(unittest.TestCase):
@@ -724,7 +863,7 @@ class TestGradientFlow(unittest.TestCase):
         self.assertGreater(total, 0.0)
 
     def test_gradient_through_nnx_param(self):
-        """The make-or-break M1 check: weights stored in nnx.Param are trainable."""
+        """The make-or-break check: weights stored in nnx.Param are trainable."""
         term = make_bias_correction(nlev=6, key=jax.random.key(9),
                                     zero_last_layer=False)
         state = _state((6, 5), jax.random.key(0))
@@ -827,3 +966,73 @@ class TestJIT(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestGradientAgainstFiniteDifferences(unittest.TestCase):
+    """The derivative is right, not merely present.
+
+    Every other gradient test here asserts the gradient is finite and non-zero,
+    which catches a severed graph but not a wrong derivative -- and a wrong
+    derivative is the failure mode that matters, because online training
+    backpropagates through hundreds of these calls and a subtly wrong gradient
+    still descends, just to the wrong place. ``check_vjp`` / ``check_jvp``
+    against finite differences is the repo convention for differentiable
+    physics (see ``speedy_condensation_test``).
+
+    Run in float64: a centred difference of a float32 function loses about half
+    its significant digits, so a float32 check could only pass at a tolerance
+    loose enough to also pass a genuinely wrong gradient. x64 is a global JAX
+    setting, so it is turned on and off around this one test rather than left
+    on for the module.
+    """
+
+    def setUp(self):
+        jax.config.update("jax_enable_x64", True)
+
+    def tearDown(self):
+        jax.config.update("jax_enable_x64", False)
+
+    def test_tendency_vjp_and_jvp_match_finite_differences(self):
+        nlev, ncols = 3, 2
+        nfeat = 4 * nlev
+
+        state = _state((nlev, ncols), jax.random.key(11))
+        layers = init_mlp(jax.random.key(12), (nfeat, 8, nfeat),
+                          zero_last_layer=False)
+        kernels = tuple(jnp.asarray(w.kernel, jnp.float64) for w in layers)
+        biases = tuple(jnp.asarray(w.bias, jnp.float64) for w in layers)
+        in_mean = jnp.zeros(nfeat, jnp.float64)
+        in_std = jnp.ones(nfeat, jnp.float64)
+        # Unit output scale keeps the tendency O(1). The real scale is
+        # ~1e-5 K/s, and finite differences of a 1e-5-sized output are
+        # dominated by rounding, which would test the tolerance rather
+        # than the gradient.
+        out_scale = jnp.ones(nfeat, jnp.float64)
+
+        def f(kernels, biases, temperature, humidity):
+            ws = [DenseWeights(kernel=k, bias=b)
+                  for k, b in zip(kernels, biases)]
+            st = PhysicsState(
+                u_wind=jnp.asarray(state.u_wind, jnp.float64),
+                v_wind=jnp.asarray(state.v_wind, jnp.float64),
+                temperature=temperature,
+                specific_humidity=humidity,
+                geopotential=jnp.asarray(state.geopotential, jnp.float64),
+                normalized_surface_pressure=jnp.asarray(
+                    state.normalized_surface_pressure, jnp.float64),
+                tracers={},
+            )
+            tend = bias_correction_tendency(
+                st, ws, in_mean, in_std, out_scale)
+            return tend.temperature, tend.specific_humidity
+
+        args = (kernels, biases,
+                jnp.asarray(state.temperature, jnp.float64),
+                jnp.asarray(state.specific_humidity, jnp.float64))
+
+        check_vjp(f, functools.partial(jax.vjp, f), args=args,
+                  atol=1e-5, rtol=1e-5, eps=1e-6)
+        check_jvp(f, functools.partial(jax.jvp, f), args=args,
+                  atol=1e-5, rtol=1e-5, eps=1e-6)
+
+

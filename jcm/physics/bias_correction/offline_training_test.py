@@ -1,4 +1,4 @@
-"""Tests for the offline warm-up pipeline (issue #356, milestone M2).
+"""Tests for the offline warm-up pipeline (issue #356).
 
 Synthetic and cloud-free: no ERA5, no Model run. Covers the target recompute
 (matches ``nudging_tendency``), the column assembly, the normalisation stats,

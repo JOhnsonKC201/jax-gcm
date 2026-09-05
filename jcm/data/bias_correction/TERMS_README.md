@@ -1,103 +1,197 @@
 # Bias-correction terms (T31 SPEEDY)
 
-What each `.npz` in this directory is, and how it scored. A "term" is a trained
-`NNBiasCorrection` saved with `term.save(path)`; load with `load_bias_correction(path)`.
+What each `.npz` in this directory is and how to regenerate it. A "term" is a
+trained `NNBiasCorrection` saved with `term.save(path)`; load one with
+`load_bias_correction(path)`.
+
+**The method, the results and the limitations are documented in
+`docs/source/bias_correction.rst`. That page is the source of truth.** This file
+is the artifact index and the reproduction recipe, nothing more. If the two ever
+disagree, the .rst is right and this file needs fixing.
 
 ## Scores
 
-All numbers are cos-latitude area-weighted RMS error vs ERA5 2001, from a 450-day free run
-(spin-up dropped). Lower is better. Temperatures in K, humidity in g/kg. Last column is the
-annual near-surface mean bias (negative = too cold). Produced by `m4_eval.py` then
-`results_table.py`. A from-scratch re-run reproduces these within ~0.05 K (a 1-year free
-run is chaotic, so its climatology has that much internal-variability scatter); every
-ranking below is robust to it.
+Cos-latitude area-weighted RMS error against ERA5 over **2016-2022**, seven
+years no term was trained on, from a free run with no nudging and no reanalysis
+input. Lower is better. Temperatures in K, humidity in g/kg. Produced by
+`m4_eval.py` writing `eval_out_holdout/`, and regenerated as a table by
+`noctx_figures.py`, which prints the same rows and writes `wide_terms_table.md`.
+(`results_table.py` is a different, older table: it reads `eval_out/`, which is
+the in-sample 2001 reference, and its rows are the 8k experiment sweep. It does
+not cover the 148k terms below.)
 
-| File | surf ann | surf DJF | surf JJA | 500 hPa | humidity | ann bias |
-|------|:---:|:---:|:---:|:---:|:---:|:---:|
-| (plain SPEEDY, no term) | 3.34 | 3.46 | 3.93 | 4.46 | 1.56 | -2.74 |
-| `online_term_t31.npz` (base) | 5.07 | 5.97 | 5.15 | 2.93 | 0.94 | -2.19 |
-| `online_term_t31_vtaper.npz` | 3.24 | 3.99 | 3.62 | 2.76 | 0.80 | -2.15 |
-| **`online_term_t31_clim_vt.npz`** (best) | **3.13** | **3.85** | **3.23** | **3.25** | **0.80** | **-1.83** |
-| `online_term_t31_lam05_vt.npz` | 3.18 | 3.88 | 3.33 | 2.68 | 0.80 | -1.97 |
-| `online_term_t31_clim30_vt.npz` | 3.15 | 3.79 | 3.24 | 3.52 | 0.81 | -1.78 |
-| `online_term_t31_lw_vt.npz` | 2.94 | 3.66 | 2.99 | 4.85 | 0.93 | -1.59 |
-| `online_term_t31_climfm_vt.npz` | 2.94 | 3.69 | 2.99 | 4.76 | 0.92 | -1.56 |
-| `online_term_t31_climsun_vt.npz` | 2.99 | 3.65 | 3.06 | 4.60 | 0.92 | -1.64 |
-| `online_term_t31_sunlam05_vt.npz` | 2.94 | 3.65 | 3.02 | 4.55 | 0.91 | -1.67 |
+| Term | net | surf ann | surf DJF | surf JJA | 500 hPa | humidity | beats plain |
+|---|---:|---:|---:|---:|---:|---:|:---:|
+| plain SPEEDY, no term | - | 3.64 | 3.60 | 4.17 | 4.73 | 1.46 | - |
+| `online_term_t31_clim_vt.npz` | 8k | 3.15 | 3.69 | 3.28 | 4.20 | 0.84 | 4 of 5 |
+| `online_term_t31_20yr_clim_vt.npz` | 8k | 3.14 | 3.89 | 3.63 | 5.02 | 0.74 | 3 of 5 |
+| `online_term_t31_big_clim_vt.npz` | 148k | 3.44 | 3.55 | 3.78 | **2.25** | 0.80 | 5 of 5 |
+| `online_term_t31_big_fmask_vt.npz` | 148k | 3.15 | 3.39 | 3.89 | 2.67 | 0.97 | 5 of 5 |
+| **`online_term_t31_big_insol_vt.npz`** | 148k | 3.29 | **3.32** | 3.87 | 2.53 | 0.79 | **5 of 5** |
 
-**Headline: `online_term_t31_clim_vt.npz` beats plain SPEEDY on 4 of 5 metrics.** The one it
-does not beat is winter (DJF) surface temperature, which stays above plain across every
-configuration tried, and the last three rows are why that is not just an untuned knob.
+`online_term_t31_big_insol_vt.npz` is the reference term. It is not best on
+every row: `big_clim_vt` is better aloft (2.25 against 2.53) and `clim_vt` is
+better in summer. It is chosen because it is the only term that is best where
+the others fail, which is winter, and because it beats plain on all five.
 
-Surface accuracy and 500 hPa accuracy trade against each other along a single frontier, and every
-lever tried so far lands on it. The land mask, the two season terms and the height-weighted loss
-all post the best surface numbers in the table (~2.94 K) and all arrive at ~4.6-4.9 K aloft, by
-three completely different mechanisms - two extra inputs and one change to the objective. `lw_vt`
-is the sharpest evidence: the loss was weighted *toward* mid-levels specifically to protect the
-500 hPa skill, and 500 hPa got worse (3.25 -> 4.85, mean bias -2.47 -> +3.02, i.e. a warm
-overshoot). Pushing harder on the mid-troposphere in the loss makes the correction there stronger,
-and the free-running response overshoots rather than converging. The frontier appears to be a
-property of the per-column correction, not of any particular knob. The reason is regional. In DJF plain SPEEDY is too cold globally
-(-2.29 K) but too *warm* over northern high-latitude land (+2.30 K), so that region's bias has
-the opposite sign to the one the correction was trained to remove. A network trained to warm
-therefore warms it too, and warms it harder the more information it has - NH>60 land DJF mean
-bias runs +2.30 (plain) -> +4.44 (`clim_vt`) -> +5.35 (`climsun_vt`) -> +6.40 (`sunlam05_vt`),
-with RMS 4.38 -> 7.80 -> 7.87 -> 8.07. The DJF gains those terms do show come from the
-midlatitudes and the ocean, not from the region that fails.
+As a share of plain's error, the two wide terms win in different places.
+`big_clim_vt` removes **52%** aloft and **45%** of the humidity error, but only
+**1%** of the winter error. `big_insol_vt` removes **46%** aloft, **46%** of the
+humidity error and **8%** of the winter error. Percentages are round-half-up on
+the *unrounded* RMS. Deriving them from the two-decimal values in the table
+gives 47 for `big_insol_vt` aloft, which is wrong by a point and has shipped
+once already.
 
-So the discriminating variable is the *sign of the local bias*, which a single column's T and q
-profile cannot carry. That makes winter a limit of the per-column shape rather than a missing
-input, and it supersedes the earlier "no surface-state input to tell frozen land from ocean"
-explanation, which predicted that a better surface input would fix it. Two different added
-inputs have now failed the same way.
+## What the table shows
+
+The first two rows are the same 8,352-parameter network, trained on one year and
+on twenty-one. More data moved surface annual and humidity but left winter worse
+than doing nothing (3.69 and 3.89 against plain's 3.60), and the 21-year term is
+worse aloft than plain as well.
+
+The last three rows are the same recipe at 148k parameters. All three beat plain
+on all five metrics, with or without a context feature. That is the finding: the
+winter failure was network capacity, not a missing input. It was diagnosed for
+weeks as a limit of correcting each column in isolation, and that diagnosis was
+wrong.
+
+Among the three wide terms, the context feature only separates them in winter
+(3.55 none, 3.39 land mask, 3.32 insolation). The extra input is 256 weights out
+of 148,512, which is too small a share to be doing the work on its own.
 
 ## What each file is
 
-- `offline_term_t31.npz`, `offline_stats_t31.nc` - the offline-pretrained warm start and its
-  normalization stats. Not run standalone; the online terms fine-tune from here.
-- `online_term_t31.npz` - **base**. Offline warm start + online rollout fine-tuning, no taper.
-  Good aloft (500 hPa 2.73) and humidity, but hurts the surface. Everything below starts here.
-- `online_term_t31_vtaper.npz` - base with a post-hoc surface taper (sigma 0.7-1.0): the
-  near-surface temperature correction is faded off, correction aloft kept. Previous best (Jul 16).
-- `online_term_t31_clim.npz` - base re-fine-tuned with the **combined loss** (48-step rollout +
-  1.0 x 4320-step climatology), 30 updates, lr 2.5e-5. Pre-taper source of `clim_vt`.
-- `online_term_t31_clim_vt.npz` - **best term**. `clim` + post-hoc surface taper (0.7-1.0).
-- `online_term_t31_lam05.npz` / `_vt` - same recipe as `clim` but climatology weight lambda=0.5
-  (more weight on the forecast term). `_vt` is the tapered version. Best 500 hPa (2.66) of all;
-  trades away some surface. The other end of the surface-vs-mid-troposphere frontier.
-- `online_term_t31_clim30.npz` / `_vt` - the `clim` recipe with a 30-day climatology window
-  (`--n-steps 1440`) instead of 90 days, everything else identical. Run as a **control** for the
-  T63 experiment, where a 90-day window makes the gradient explode (norm 1.9e6 against 12 at T31)
-  and the fine-tune therefore had to use 30 days. Shortening the window at T31 costs 0.27 K at
-  500 hPa (3.25 -> 3.52) and leaves the other four metrics within scatter, while retraining at T63
-  cost 1.19 K at 500 hPa. So the shorter window accounts for roughly a quarter of the T63
-  degradation and the rest is a property of training at that resolution. Still beats plain on 4 of
-  5, so a 30-day window is a viable recipe, just a slightly worse one.
-- `online_term_t31_climfm.npz` / `_vt` - `clim` recipe plus the land mask (`fmask`) as a context
-  input (first layer widened with zero rows). Best surface, but broke 500 hPa (4.79). The land
-  mask did not fix winter: a static land/ocean map is the wrong proxy for winter surface state
-  (sea ice makes high-latitude ocean behave like land). Tested-and-rejected idea.
+- `offline_stats_t31.nc` - input normalisation statistics. Every warm start is
+  rebuilt from these, so a term without them is not reproducible. Shipped for
+  that reason.
+- `offline_term_t31.npz` - the offline-pretrained warm start. Never run
+  standalone; it is unstable by construction, and the rollout stage is what
+  fixes that.
+- `online_term_t31.npz` - the base term: offline warm start plus online rollout
+  fine-tuning, no taper. Good aloft and on humidity, hurts the surface. This is
+  what notebooks 07 and 08 produce.
+- `online_term_t31_clim_vt.npz` - the base re-fine-tuned with the combined loss
+  (48-step rollout plus climatology), then surface-tapered. The best small
+  network on a single training year, and the previous headline.
+- `online_term_t31_20yr_clim_vt.npz` - the same small network trained on
+  1995-2015 from the per-year cache. Kept because it is the control that shows
+  more data did not fix winter.
+- `online_term_t31_big_clim_vt.npz` - 148k network, no context feature.
+- `online_term_t31_big_fmask_vt.npz` - 148k network with the static land/sea
+  mask as context.
+- `online_term_t31_big_insol_vt.npz` - 148k network with daily-mean
+  top-of-atmosphere insolation as context. **The shipped reference term.**
+
+The `_vt` suffix means a post-hoc surface taper over sigma 0.7 to 1.0: the
+near-surface temperature correction is faded to zero while the correction aloft
+and the humidity correction are kept. It is applied by `add_surface_taper.py`
+after training. Without it the near-surface temperature correction makes the
+surface worse; with the shipped term, removing it takes winter from 3.32 to 5.33
+and turns 5 of 5 into 2 of 5.
+
+Terms from the wider experiment set (seed repeats, lambda sweeps, level-weighted
+losses, the T63 transfer, the 30-day climatology-window control) are not shipped.
+They exist in the project record but nothing in the repo references them.
 
 ## Reproduce
 
+Every stage needs a GPU except the taper. `JCM_REPO` overrides the repo root if
+you run these from outside the checkout.
+
 ```bash
-# 1. train (GPU): base -> clim
-CUDA_VISIBLE_DEVICES=<gpu> XLA_PYTHON_CLIENT_PREALLOCATE=false python finetune_climatology.py \
-    online_term_t31.npz online_term_t31_clim.npz \
-    --n-steps 4320 --rollout-steps 48 --lam 1.0 --updates 30 --lr 2.5e-5 \
-    --year 2001 --spinup-days 10 --pole-floor 0.3 --start-pool 3
-# 2. apply the surface taper (no GPU): clim -> clim_vt
+# 0. build the per-year ERA5 and nudged-state cache. Lives OUTSIDE the repo:
+#    roughly 1.1 GB per year. Resumable.
+python build_era5_cache.py --years 1995-2015
+python build_era5_cache.py --years 2016-2022      # the held-out span
+
+# 1. offline warm start on the training years
+python train_offline_multiyear.py --years 1995-2015 --val-years 2016-2022 \
+    --hidden 256,256,256 \
+    --out jcm/data/bias_correction/offline_term_t31_big.npz
+
+# 2. rollout curriculum. The update count matters, see the note below.
+python train_online_multiyear.py \
+    jcm/data/bias_correction/offline_term_t31_big.npz \
+    jcm/data/bias_correction/online_term_t31_big.npz \
+    --years 1995-2015 --start-pool 21 --updates 500,500,500,250
+
+# 3. climatology fine-tune, 30-day window, adding the insolation input
+python finetune_climatology.py \
+    jcm/data/bias_correction/online_term_t31_big.npz \
+    jcm/data/bias_correction/online_term_t31_big_insol.npz \
+    --years 1995-2015 --start-pool 21 --n-steps 1440 --rollout-steps 48 \
+    --lam 1.0 --updates 210 --lr 2.5e-5 --pole-floor 0.3 --context insol
+
+# 4. surface taper. No GPU.
 CUDA_VISIBLE_DEVICES="" python add_surface_taper.py \
-    online_term_t31_clim.npz online_term_t31_clim_vt.npz 0.7 1.0
-# 3. evaluate -> eval_out/eval_fields_clim_vt.nc
-M4_TERM=.../online_term_t31_clim_vt.npz M4_TAG=clim_vt CUDA_VISIBLE_DEVICES=<gpu> python m4_eval.py
+    jcm/data/bias_correction/online_term_t31_big_insol.npz \
+    jcm/data/bias_correction/online_term_t31_big_insol_vt.npz 0.7 1.0
+
+# 5. score on the held-out years
+M4_YEAR=2016 M4_DAYS=2645 M4_OUT_DIR=$PWD/eval_out_holdout \
+    M4_TERM=jcm/data/bias_correction/online_term_t31_big_insol_vt.npz \
+    M4_TAG=big_insol_vt python m4_eval.py
 ```
 
-Note on `lam05`/`climfm`: same steps, changing `--lam 0.5` or adding `--context fmask` in step 1.
+Drop `--context insol` in step 3 for `big_clim_vt`, or use `--context fmask` for
+`big_fmask_vt`. Drop `--hidden 256,256,256` in step 1 for the 8k network.
 
-## Canonical-term note (for the PI)
+### Figures
 
-`online_term_t31.npz` (base) is the reproducible offline->online pipeline output. `clim_vt` is
-that base re-fine-tuned with the climatology loss and then surface-tapered as a **post-hoc**
-step. The notebooks/tests still default to `online_term_t31.npz`; whether to promote `clim_vt`
-to the shipped default is a project decision, not yet applied.
+The figure scripts read `eval_out_holdout/` and need no GPU. Each defaults to
+the `big_insol_vt` story, so an unqualified run reproduces the existing set;
+the environment variables below redraw the same figures for a different term.
+Always redirect `M4_FIG_OUT`, or the redraw overwrites the figures a deck was
+built from.
+
+```bash
+# maps, schematic, architecture and bar chart, for the profile-only term
+M4_HEAD_TAG=big_clim_vt M4_FIG_OUT=<dir> python talk_figures.py
+
+# same, for the wide F2 variant a slide may use instead of the standard one
+M4_HEAD_TAG=big_clim_vt M4_FIG_OUT=<dir> python F2_where_it_helps_v2.py
+
+# side-by-side scorecard; pick the terms and which row is boxed
+M4_WIDE_TERMS=big_clim_vt,big_insol_vt M4_HILITE=big_insol_vt \
+    M4_G2_HEIGHT=3.25 M4_FIG_OUT=<dir> python noctx_figures.py
+
+# cost-vs-result chart. Both numbers are stated, not derived; see the note in
+# the script about why the percentage is not computed from the two it prints.
+M4_NETWORK_ERR=2.25 M4_GAIN=52 python cost_comparison_figure.py <dir>
+```
+
+`talk_figures.py` derives its input count (32 or 33), the "+ sunlight" caption
+and the weight count (148,256 or 148,512) from `M4_HEAD_TAG`, so the schematic
+and architecture diagrams cannot disagree with the term the maps were drawn
+for.
+
+### Three settings that were found the hard way
+
+Each of these was found by the term going non-finite in the 450-day evaluation,
+not by reasoning about it in advance.
+
+- The rollout stage needs roughly **1750 updates**, not a count scaled to the
+  start pool. An offline term is unstable by construction and this stage is what
+  fixes it. 147 updates left it diverging while every training loss looked
+  healthy.
+- The climatology window must be **30 days, not 90**. With 21 start years a
+  90-day window gave gradients of 1e5 to 1e7 and the loss rose every epoch.
+  30 days gives about 4 and it descends.
+- Rollout starts must be spread across the **seasonal cycle** as well as across
+  years. The climatology stage can keep a fixed window; a rollout term cannot.
+
+### Why the winter diagnosis changed
+
+Before the wide network, the record here argued that winter was a structural
+limit of correcting a column in isolation. The reasoning was that in DJF plain
+SPEEDY is too cold globally but too warm over northern high-latitude land, so
+that region's bias has the opposite sign to the one the correction was trained
+to remove, and a single column's profile cannot carry the sign of its own local
+bias. Two different added inputs, a land mask and an insolation signal, both
+failed the same way at 8k parameters, which looked like confirmation.
+
+The wide network beats plain in winter with no context feature at all, so that
+explanation was wrong. What the small network lacked was capacity to represent a
+correction that changes sign by region, not information about which region it
+was in. The earlier argument is kept here because the evidence for it was real
+and the way it failed is the useful part.

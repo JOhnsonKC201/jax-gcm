@@ -15,3 +15,4 @@ API
    jcm.physics_interface.PhysicsTendency
    jcm.physics_interface.Physics
    jcm.checkpoint
+   jcm.physics.bias_correction

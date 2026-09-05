@@ -1,10 +1,10 @@
 """Online fine-tuning of the NN bias correction by backprop through rollouts.
 
-Issue #356, milestone M3. M2 fit the network offline to the recorded nudge,
+Issue #356. The offline stage fits the network to the recorded nudge,
 which teaches it what SPEEDY got wrong on nudged states but never makes it
 answer for its own downstream consequences; composed with free-running SPEEDY
 the offline term destabilises the model (the standard offline-training
-failure, Rasp 2020). M3 closes the loop: start from a saved near-ERA5 state,
+failure, Rasp 2020). This stage closes the loop: start from a saved near-ERA5 state,
 run the model N steps with the term active, compare the final state to ERA5
 at that lead time, and backprop the error through the whole rollout into the
 weights (stage 2 of the Rasp recipe).
@@ -27,7 +27,7 @@ Design choices, and why:
 
 * The loss is the area-weighted, per-level-normalized MSE on temperature and
   humidity at the final step only. Normalizing by the per-level stds from the
-  M2 stats makes 1 sigma of T error and 1 sigma of q error commensurate;
+  the offline stats makes 1 sigma of T error and 1 sigma of q error commensurate;
   stds are floored at a fraction of their column maximum so near-zero
   variance levels (stratospheric humidity) cannot dominate the loss.
 
@@ -128,7 +128,7 @@ def level_weights(spec, nlev: int) -> jnp.ndarray:
 
 
 def stds_from_stats(in_std, nlev: int, *, floor_frac: float = 0.05):
-    """Per-level T and q stds sliced out of the M2 ``in_std`` buffer.
+    """Per-level T and q stds sliced out of the offline ``in_std`` buffer.
 
     ``in_std`` is the feature-space vector from
     :func:`jcm.physics.bias_correction.offline_training.compute_norm_stats`,
@@ -389,7 +389,7 @@ def train_online(layers, build_model, forcing, samples, stages=None, *,
     """Fine-tune ``layers`` through the rollout-length curriculum.
 
     Args:
-        layers: initial MLP weights, normally the M2 offline term's (warm
+        layers: initial MLP weights, normally the offline term's (warm
             start). A zero-init output layer has zero gradient, same caveat
             as the offline trainer.
         build_model: callable ``layers -> Model`` (see

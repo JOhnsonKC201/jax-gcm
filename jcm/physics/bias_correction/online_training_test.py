@@ -275,7 +275,7 @@ class TestRolloutLoss(unittest.TestCase):
         self.assertGreater(total, 0.0)
 
     def test_zero_init_term_matches_no_term_baseline(self):
-        # The M1 no-op guarantee must survive the rollout: a zero-init term
+        # The no-op guarantee must survive the rollout: a zero-init term
         # gives exactly the loss of a model with no correction at all.
         zero_layers = init_mlp(jax.random.key(1), (N_IO, 8, N_IO),
                                zero_last_layer=True)
@@ -350,7 +350,7 @@ class TestClimatologyLoss(unittest.TestCase):
         self.assertGreater(total, 0.0)
 
     def test_zero_init_term_matches_no_term_baseline(self):
-        # The M1 no-op guarantee must survive the averaged path too: a zero-init
+        # The no-op guarantee must survive the averaged path too: a zero-init
         # term gives exactly the time-mean loss of a model with no correction.
         zero_layers = init_mlp(jax.random.key(1), (N_IO, 8, N_IO),
                                zero_last_layer=True)
